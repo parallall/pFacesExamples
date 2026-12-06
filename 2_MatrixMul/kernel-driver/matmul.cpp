@@ -114,26 +114,25 @@ MatrixMulKernel::MatrixMulKernel(
 }
 
 void MatrixMulKernel::configureParallelProgram(pfacesParallelProgram& parallelProgram) {
-  PFACES_ASSERT_CONTEXT(
-    parallelProgram.countTargetDevices() == 1U,
-    "2_MatrixMul targets a single OpenCL device.");
-
   const auto& thisMachine = parallelProgram.getMachine();
-  const auto& thisDevice = parallelProgram.getTargetDevices()[0];
-  const size_t thisDeviceIdx = parallelProgram.getTargetDevicesIndicies()[0];
+  const auto& targetDevices = parallelProgram.getTargetDevicesIndicies();
+  const auto& firstDevice = parallelProgram.getTargetDevices()[0];
 
-  const size_t maxWg = thisDevice.get().getInfo<CL_DEVICE_MAX_WORK_GROUP_SIZE>();
-  if (m_state->tileSize * m_state->tileSize > maxWg) {
-    throw std::runtime_error(
-      "tile_size^2 (" + std::to_string(m_state->tileSize * m_state->tileSize) +
-      ") exceeds device max work-group size (" + std::to_string(maxWg) + ").");
+  for (const auto& devRef : parallelProgram.getTargetDevices()) {
+    const size_t maxWg = devRef.get().getInfo<CL_DEVICE_MAX_WORK_GROUP_SIZE>();
+    if (m_state->tileSize * m_state->tileSize > maxWg) {
+      throw std::runtime_error(
+        "tile_size^2 (" + std::to_string(m_state->tileSize * m_state->tileSize) +
+        ") exceeds device max work-group size (" + std::to_string(maxWg) + ").");
+    }
   }
 
-  const cl::NDRange ndGlobal(m_state->padN, m_state->padM);
-  const cl::NDRange ndLocal(m_state->tileSize, m_state->tileSize);
-  const cl::NDRange ndOffset(0U, 0U);
+  const cl::NDRange ndGlobal(m_state->padN, m_state->padM, 1U);
+  const cl::NDRange ndLocal(m_state->tileSize, m_state->tileSize, 1U);
+  const cl::NDRange ndOffset(0U, 0U, 0U);
 
-  allocateMemory(parallelProgram.m_dataPool, thisMachine, {thisDeviceIdx}, 1U, false);
+  const auto memReport = allocateMemory(parallelProgram.m_dataPool, thisMachine, targetDevices, 1U, false);
+  const size_t cBufIdx = getBufferIndex("matmul", "C", memReport);
 
   std::vector<float> initA(m_state->m * m_state->k);
   std::vector<float> initB(m_state->k * m_state->n);
@@ -153,19 +152,93 @@ void MatrixMulKernel::configureParallelProgram(pfacesParallelProgram& parallelPr
   memoryWriteArgument(
     parallelProgram.m_dataPool, 0U, 1U, reinterpret_cast<const char*>(initB.data()), initB.size() * sizeof(float), 0U);
 
-  if (!parallelProgram.m_useHostMemory) {
-    for (size_t argIdx : {0U, 1U}) {
-      auto writeJob = std::make_shared<pfacesDeviceWriteJob>(thisDevice, 0U, 3U, argIdx);
-      parallelProgram.addNetInstruction()->setAsWriteDeviceBuffer(writeJob);
+  // Partition output rows in tile- and sub-buffer-aligned slabs across devices via pfacesParallelAdvisor.
+  const size_t alignBytes = std::max<size_t>(1U, thisMachine.getGlobalBaseAddressAlignmentBytes(targetDevices));
+  const size_t rowStrideBytes = m_state->n * sizeof(float);
+  size_t rowUnit = m_state->tileSize;
+  while (rowUnit < m_state->padM && ((rowUnit * rowStrideBytes) % alignBytes) != 0U) {
+    rowUnit += m_state->tileSize;
+  }
+  const size_t numRowUnits = std::max<size_t>(1U, (m_state->padM + rowUnit - 1U) / rowUnit);
+
+  pfacesParallelAdvisor advisor(thisMachine, targetDevices);
+  cl::NDRange scaledRange(numRowUnits * alignBytes, 1U, 1U);
+  cl::NDRange scaledOffset(0U, 0U, 0U);
+  auto weightJobs = advisor.distributeJob(
+    *this,
+    0U,
+    scaledRange,
+    scaledOffset,
+    parallelProgram.m_isFixedJobDistribution,
+    parallelProgram.m_fixedJobDistribution,
+    true,
+    false,
+    false);
+
+  // Convert scaled advisor chunks to integer row units (at least 1 unit per active device, capped at numRowUnits).
+  const size_t activeCount = std::min(weightJobs.size(), numRowUnits);
+  std::vector<size_t> unitsPerJob(activeCount, 1U);
+  if (activeCount == 1U) {
+    unitsPerJob[0] = numRowUnits;
+  } else {
+    size_t totalScaled = 0U;
+    for (size_t i = 0; i < activeCount; i++) {
+      totalScaled += weightJobs[i]->getTasks()[0]->ndRangeGlobal[0];
+    }
+    size_t assigned = 0U;
+    for (size_t i = 0; i < activeCount; i++) {
+      if (i + 1U == activeCount) {
+        unitsPerJob[i] = numRowUnits - assigned;
+      } else {
+        const double frac = static_cast<double>(weightJobs[i]->getTasks()[0]->ndRangeGlobal[0]) /
+                            static_cast<double>(std::max<size_t>(1U, totalScaled));
+        size_t u = std::max<size_t>(1U, static_cast<size_t>(std::llround(frac * static_cast<double>(numRowUnits))));
+        const size_t maxAllowed = numRowUnits - assigned - (activeCount - 1U - i);
+        u = std::min(u, maxAllowed);
+        unitsPerJob[i] = u;
+        assigned += u;
+      }
     }
   }
 
-  auto execJob = std::make_shared<pfacesDeviceExecuteJob>(thisDevice);
-  execJob->setKernelFunctionIdx(0, 3U);
-  execJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndOffset, ndGlobal, ndLocal));
-  parallelProgram.addNetInstruction()->setAsDeviceExecute(execJob);
+  if (!parallelProgram.m_useHostMemory) {
+    for (size_t argIdx : {0U, 1U}) {
+      auto writeJob = std::make_shared<pfacesDeviceWriteJob>(firstDevice, 0U, 3U, argIdx);
+      parallelProgram.addNetInstruction()->setAsWriteDeviceBuffer(writeJob);
+    }
+    if (parallelProgram.countTargetDevices() > 1U) {
+      parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+    }
+  }
 
-  auto readJob = std::make_shared<pfacesDeviceReadJob>(thisDevice, 0U, 3U, 2U);
+  size_t rowCursor = 0U;
+  for (size_t i = 0; i < activeCount; i++) {
+    const size_t rowsForDev = std::min(unitsPerJob[i] * rowUnit, m_state->padM - rowCursor);
+    if (rowsForDev == 0U)
+      continue;
+
+    auto execJob = std::make_shared<pfacesDeviceExecuteJob>(weightJobs[i]->getDevice());
+    execJob->setKernelFunctionIdx(0, 3U);
+    execJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(
+      cl::NDRange(0U, rowCursor, 0U), cl::NDRange(m_state->padN, rowsForDev, 1U), ndLocal));
+
+    if (parallelProgram.countTargetDevices() > 1U) {
+      const size_t actualStart = std::min(rowCursor, m_state->m);
+      const size_t actualEnd = std::min(rowCursor + rowsForDev, m_state->m);
+      const size_t subBase = actualStart * rowStrideBytes;
+      const size_t subSize = (actualEnd > actualStart)
+                               ? ((actualEnd - actualStart) * rowStrideBytes)
+                               : parallelProgram.m_dataPool[cBufIdx].second;
+      execJob->setSubBufferBase(2U, subBase);
+      execJob->setSubBufferSize(2U, subSize);
+    }
+
+    parallelProgram.addNetInstruction()->setAsDeviceExecute(execJob);
+    rowCursor += rowsForDev;
+  }
+  parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+
+  auto readJob = std::make_shared<pfacesDeviceReadJob>(firstDevice, 0U, 3U, 2U);
   parallelProgram.addNetInstruction()->setAsReadDeviceBuffer(readJob);
   parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
 
@@ -181,9 +254,9 @@ void MatrixMulKernel::configureTuneParallelProgram(
   const auto& thisMachine = tuneParallelProgram.getMachine();
   const auto& thisDevice = tuneParallelProgram.getTargetDevices()[0];
 
-  const cl::NDRange ndGlobal(m_state->padN, m_state->padM);
-  const cl::NDRange ndLocal(m_state->tileSize, m_state->tileSize);
-  const cl::NDRange ndOffset(0U, 0U);
+  const cl::NDRange ndGlobal(m_state->padN, m_state->padM, 1U);
+  const cl::NDRange ndLocal(m_state->tileSize, m_state->tileSize, 1U);
+  const cl::NDRange ndOffset(0U, 0U, 0U);
 
   allocateMemory(
     tuneParallelProgram.m_dataPool, thisMachine, tuneParallelProgram.getTargetDevicesIndicies(), 1U, true);
@@ -200,6 +273,7 @@ void MatrixMulKernel::configureTuneParallelProgram(
   tuneParallelProgram.m_Universal_offsetNDRange = ndOffset;
   tuneParallelProgram.m_Process_globalNDRange = ndGlobal;
   tuneParallelProgram.m_Process_offsetNDRange = ndOffset;
+  tuneParallelProgram.m_isInitialized = true;
 }
 
 }  // namespace pFacesExamples

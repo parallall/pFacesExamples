@@ -37,6 +37,7 @@ kernel void matmul(
     }
 
     if (row < (size_t)MAT_M && col < (size_t)MAT_N) {
-        C[row * (size_t)MAT_N + col] = acc;
+        const size_t localRow = row - get_global_offset(1);
+        C[localRow * (size_t)MAT_N + col] = acc;
     }
 }

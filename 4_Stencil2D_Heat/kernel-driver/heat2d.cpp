@@ -211,27 +211,26 @@ size_t Heat2DKernel::advanceLoopPair() {
 }
 
 void Heat2DKernel::configureParallelProgram(pfacesParallelProgram& parallelProgram) {
-  PFACES_ASSERT_CONTEXT(
-    parallelProgram.countTargetDevices() == 1U,
-    "4_Stencil2D_Heat expects a single target OpenCL device (-d 1).");
-
-  const size_t thisDeviceIdx = parallelProgram.getTargetDevicesIndicies()[0];
   const auto& thisMachine = parallelProgram.getMachine();
-  const auto& thisDevice = parallelProgram.getTargetDevices()[0];
-  const size_t maxWg = thisDevice.get().getInfo<CL_DEVICE_MAX_WORK_GROUP_SIZE>();
-  if (m_state->wgX * m_state->wgY > maxWg) {
-    throw std::runtime_error(
-      "wg_x * wg_y (" + std::to_string(m_state->wgX * m_state->wgY) +
-      ") exceeds device max work-group size (" + std::to_string(maxWg) + ").");
+  const auto& targetDevices = parallelProgram.getTargetDevicesIndicies();
+  const auto& firstDevice = parallelProgram.getTargetDevices()[0];
+
+  for (const auto& devRef : parallelProgram.getTargetDevices()) {
+    const size_t maxWg = devRef.get().getInfo<CL_DEVICE_MAX_WORK_GROUP_SIZE>();
+    if (m_state->wgX * m_state->wgY > maxWg) {
+      throw std::runtime_error(
+        "wg_x * wg_y (" + std::to_string(m_state->wgX * m_state->wgY) +
+        ") exceeds device max work-group size (" + std::to_string(maxWg) + ").");
+    }
   }
 
   const size_t globalX = roundUpMultiple(m_state->width, m_state->wgX);
   const size_t globalY = roundUpMultiple(m_state->height, m_state->wgY);
-  const cl::NDRange ndGlobal(globalX, globalY);
-  const cl::NDRange ndLocal(m_state->wgX, m_state->wgY);
-  const cl::NDRange ndOffset(0U, 0U);
+  const cl::NDRange ndGlobal(globalX, globalY, 1U);
+  const cl::NDRange ndLocal(m_state->wgX, m_state->wgY, 1U);
+  const cl::NDRange ndOffset(0U, 0U, 0U);
 
-  const auto memReport = allocateMemory(parallelProgram.m_dataPool, thisMachine, {thisDeviceIdx}, 1U, true);
+  const auto memReport = allocateMemory(parallelProgram.m_dataPool, thisMachine, targetDevices, 1U, true);
   m_state->gridABufIdx = getBufferIndex("jacobiStepAB", "grid_in", memReport);
   m_state->completedPairs = 0U;
 
@@ -241,28 +240,128 @@ void Heat2DKernel::configureParallelProgram(pfacesParallelProgram& parallelProgr
     parallelProgram.m_dataPool, 0U, 0U,
     reinterpret_cast<const char*>(initGrid.data()), initGrid.size() * sizeof(float), 0U);
 
+  // Partition rows in work-group- and sub-buffer-aligned slabs across devices.
+  const size_t alignBytes = std::max<size_t>(1U, thisMachine.getGlobalBaseAddressAlignmentBytes(targetDevices));
+  const size_t rowStrideBytes = m_state->width * sizeof(float);
+  size_t rowUnit = m_state->wgY;
+  while (rowUnit < globalY && ((rowUnit * rowStrideBytes) % alignBytes) != 0U) {
+    rowUnit += m_state->wgY;
+  }
+  const size_t numRowUnits = std::max<size_t>(1U, (globalY + rowUnit - 1U) / rowUnit);
+
+  pfacesParallelAdvisor advisor(thisMachine, targetDevices);
+  cl::NDRange scaledRange(numRowUnits * alignBytes, 1U, 1U);
+  cl::NDRange scaledOffset(0U, 0U, 0U);
+  auto weightJobs = advisor.distributeJob(
+    *this,
+    0U,
+    scaledRange,
+    scaledOffset,
+    parallelProgram.m_isFixedJobDistribution,
+    parallelProgram.m_fixedJobDistribution,
+    true,
+    false,
+    false);
+
+  const size_t activeCount = std::min(weightJobs.size(), numRowUnits);
+  std::vector<size_t> unitsPerJob(activeCount, 1U);
+  if (activeCount == 1U) {
+    unitsPerJob[0] = numRowUnits;
+  } else {
+    size_t totalScaled = 0U;
+    for (size_t i = 0; i < activeCount; i++) {
+      totalScaled += weightJobs[i]->getTasks()[0]->ndRangeGlobal[0];
+    }
+    size_t assigned = 0U;
+    for (size_t i = 0; i < activeCount; i++) {
+      if (i + 1U == activeCount) {
+        unitsPerJob[i] = numRowUnits - assigned;
+      } else {
+        const double frac = static_cast<double>(weightJobs[i]->getTasks()[0]->ndRangeGlobal[0]) /
+                            static_cast<double>(std::max<size_t>(1U, totalScaled));
+        size_t u = std::max<size_t>(1U, static_cast<size_t>(std::llround(frac * static_cast<double>(numRowUnits))));
+        const size_t maxAllowed = numRowUnits - assigned - (activeCount - 1U - i);
+        u = std::min(u, maxAllowed);
+        unitsPerJob[i] = u;
+        assigned += u;
+      }
+    }
+  }
+
   if (!parallelProgram.m_useHostMemory) {
-    auto writeGridJob = std::make_shared<pfacesDeviceWriteJob>(thisDevice, 0U, 2U, 0U);
+    auto writeGridJob = std::make_shared<pfacesDeviceWriteJob>(firstDevice, 0U, 2U, 0U);
     parallelProgram.addNetInstruction()->setAsWriteDeviceBuffer(writeGridJob);
+    if (parallelProgram.countTargetDevices() > 1U) {
+      parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+    }
   }
 
   const size_t loopStartIdx = parallelProgram.m_spInstructionList.size();
 
-  auto stepABJob = std::make_shared<pfacesDeviceExecuteJob>(thisDevice);
-  stepABJob->setKernelFunctionIdx(0, 2U);
-  stepABJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndOffset, ndGlobal, ndLocal));
-  parallelProgram.addNetInstruction()->setAsDeviceExecute(stepABJob);
-
-  auto stepBAJob = std::make_shared<pfacesDeviceExecuteJob>(thisDevice);
-  stepBAJob->setKernelFunctionIdx(1, 2U);
-  stepBAJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndOffset, ndGlobal, ndLocal));
-  parallelProgram.addNetInstruction()->setAsDeviceExecute(stepBAJob);
-
+  // Step AB across all active devices
+  size_t rowCursor = 0U;
+  for (size_t i = 0; i < activeCount; i++) {
+    const size_t rowsForDev = std::min(unitsPerJob[i] * rowUnit, globalY - rowCursor);
+    if (rowsForDev == 0U)
+      continue;
+    auto stepABJob = std::make_shared<pfacesDeviceExecuteJob>(weightJobs[i]->getDevice());
+    stepABJob->setKernelFunctionIdx(0, 2U);
+    stepABJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(
+      cl::NDRange(0U, rowCursor, 0U), cl::NDRange(globalX, rowsForDev, 1U), ndLocal));
+    if (parallelProgram.countTargetDevices() > 1U) {
+      const size_t actualStart = std::min(rowCursor, m_state->height);
+      const size_t actualEnd = std::min(rowCursor + rowsForDev, m_state->height);
+      stepABJob->setSubBufferBase(1U, actualStart * rowStrideBytes);
+      stepABJob->setSubBufferSize(1U, (actualEnd - actualStart) * rowStrideBytes);
+    }
+    parallelProgram.addNetInstruction()->setAsDeviceExecute(stepABJob);
+    rowCursor += rowsForDev;
+  }
   parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+
+  if (!parallelProgram.m_useHostMemory && parallelProgram.countTargetDevices() > 1U) {
+    auto syncReadB = std::make_shared<pfacesDeviceReadJob>(firstDevice, 0U, 2U, 1U);
+    parallelProgram.addNetInstruction()->setAsReadDeviceBuffer(syncReadB);
+    parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+    auto syncWriteB = std::make_shared<pfacesDeviceWriteJob>(firstDevice, 0U, 2U, 1U);
+    parallelProgram.addNetInstruction()->setAsWriteDeviceBuffer(syncWriteB);
+    parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+  }
+
+  // Step BA across all active devices
+  rowCursor = 0U;
+  for (size_t i = 0; i < activeCount; i++) {
+    const size_t rowsForDev = std::min(unitsPerJob[i] * rowUnit, globalY - rowCursor);
+    if (rowsForDev == 0U)
+      continue;
+    auto stepBAJob = std::make_shared<pfacesDeviceExecuteJob>(weightJobs[i]->getDevice());
+    stepBAJob->setKernelFunctionIdx(1, 2U);
+    stepBAJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(
+      cl::NDRange(0U, rowCursor, 0U), cl::NDRange(globalX, rowsForDev, 1U), ndLocal));
+    if (parallelProgram.countTargetDevices() > 1U) {
+      const size_t actualStart = std::min(rowCursor, m_state->height);
+      const size_t actualEnd = std::min(rowCursor + rowsForDev, m_state->height);
+      stepBAJob->setSubBufferBase(1U, actualStart * rowStrideBytes);
+      stepBAJob->setSubBufferSize(1U, (actualEnd - actualStart) * rowStrideBytes);
+    }
+    parallelProgram.addNetInstruction()->setAsDeviceExecute(stepBAJob);
+    rowCursor += rowsForDev;
+  }
+  parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+
+  if (!parallelProgram.m_useHostMemory && parallelProgram.countTargetDevices() > 1U) {
+    auto syncReadA = std::make_shared<pfacesDeviceReadJob>(firstDevice, 0U, 2U, 0U);
+    parallelProgram.addNetInstruction()->setAsReadDeviceBuffer(syncReadA);
+    parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+    auto syncWriteA = std::make_shared<pfacesDeviceWriteJob>(firstDevice, 0U, 2U, 0U);
+    parallelProgram.addNetInstruction()->setAsWriteDeviceBuffer(syncWriteA);
+    parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+  }
+
   parallelProgram.addNetInstruction()->setAsHostFunction(hostStepLoopCheck, "hostStepLoopCheck");
   parallelProgram.addNetInstruction()->setAsJumpNe(loopStartIdx);
 
-  auto readGridJob = std::make_shared<pfacesDeviceReadJob>(thisDevice, 0U, 2U, 0U);
+  auto readGridJob = std::make_shared<pfacesDeviceReadJob>(firstDevice, 0U, 2U, 0U);
   parallelProgram.addNetInstruction()->setAsReadDeviceBuffer(readGridJob);
   parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
 
@@ -274,8 +373,31 @@ void Heat2DKernel::configureParallelProgram(pfacesParallelProgram& parallelProgr
 
 void Heat2DKernel::configureTuneParallelProgram(
   pfacesParallelProgram& tuneParallelProgram, size_t targetFunctionIdx) {
-  std::ignore = tuneParallelProgram;
-  std::ignore = targetFunctionIdx;
+  const auto& thisMachine = tuneParallelProgram.getMachine();
+  const auto& targetDevices = tuneParallelProgram.getTargetDevicesIndicies();
+  const auto& thisDevice = tuneParallelProgram.getTargetDevices()[0];
+
+  const size_t globalX = roundUpMultiple(m_state->width, m_state->wgX);
+  const size_t globalY = roundUpMultiple(m_state->height, m_state->wgY);
+  const cl::NDRange ndGlobal(globalX, globalY, 1U);
+  const cl::NDRange ndLocal(m_state->wgX, m_state->wgY, 1U);
+  const cl::NDRange ndOffset(0U, 0U, 0U);
+
+  allocateMemory(tuneParallelProgram.m_dataPool, thisMachine, targetDevices, 1U, true);
+
+  auto tuneJob = std::make_shared<pfacesDeviceExecuteJob>(thisDevice);
+  tuneJob->setKernelFunctionIdx(static_cast<int>(targetFunctionIdx), 2U);
+  tuneJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndOffset, ndGlobal, ndLocal));
+
+  tuneParallelProgram.m_spInstructionList.clear();
+  tuneParallelProgram.addNetInstruction()->setAsDeviceExecute(tuneJob);
+  tuneParallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+
+  tuneParallelProgram.m_Universal_globalNDRange = ndGlobal;
+  tuneParallelProgram.m_Universal_offsetNDRange = ndOffset;
+  tuneParallelProgram.m_Process_globalNDRange = ndGlobal;
+  tuneParallelProgram.m_Process_offsetNDRange = ndOffset;
+  tuneParallelProgram.m_isInitialized = true;
 }
 
 }  // namespace pFacesExamples

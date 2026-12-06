@@ -37,11 +37,12 @@ inline void nbodyStepImpl(
   }
 
   if (active) {
-    float4 myVel = vel[gid];
+    const uint localIdx = gid - (uint)get_global_offset(0);
+    float4 myVel = vel[localIdx];
     myVel.xyz += acc * dt;
     const float4 nextPos = (float4)(myPos.xyz + myVel.xyz * dt, myPos.w);
-    vel[gid] = myVel;
-    pos_out[gid] = nextPos;
+    vel[localIdx] = myVel;
+    pos_out[localIdx] = nextPos;
   }
 }
 

@@ -25,5 +25,6 @@ vecadd {
         baseTypeSize = "4";
         baseTypeMultiple = "1";
         isRangeScalable = "true";
+        requiresSubBuffering = "true";
     }
 }

@@ -15,6 +15,8 @@ struct HistogramState {
   size_t numGroups = 64U;
   size_t inDataBufIdx = 0U;
   size_t binsBufIdx = 0U;
+  size_t activeDeviceCount = 1U;
+  size_t perDevBinsStrideU32 = kNumBins;
 };
 
 /** 256-bin parallel histogram kernel using __local privatization and atomics. */
@@ -28,6 +30,8 @@ public:
 
   void configureParallelProgram(pfacesParallelProgram& parallelProgram) override;
   void configureTuneParallelProgram(pfacesParallelProgram& tuneParallelProgram, size_t targetFunctionIdx) override;
+
+  const std::shared_ptr<HistogramState>& getState() const { return m_state; }
 
 private:
   std::shared_ptr<HistogramState> m_state;

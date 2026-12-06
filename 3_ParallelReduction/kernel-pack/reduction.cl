@@ -1,12 +1,15 @@
 #define RED_N @@RED_N@@
 #define NUM_GROUPS @@NUM_GROUPS@@
+#ifndef PARTIAL_TOTAL_LEN
+#define PARTIAL_TOTAL_LEN NUM_GROUPS
+#endif
 
 kernel void reducePartial(
     global const float* in_data,
     global float* partial_sums,
     local float* scratch) {
     const size_t gid = get_global_id(0);
-    const size_t gsize = get_global_size(0);
+    const size_t gsize = (size_t)UNIVERSAL_WIDTH_X;
     const size_t lid = get_local_id(0);
     const size_t lsize = get_local_size(0);
     const size_t grp = get_group_id(0);
@@ -37,7 +40,11 @@ kernel void reduceFinal(
     const size_t lid = get_local_id(0);
     const size_t lsize = get_local_size(0);
 
-    scratch[lid] = (lid < (size_t)NUM_GROUPS) ? partial_sums[lid] : 0.0f;
+    float acc = 0.0f;
+    for (size_t idx = lid; idx < (size_t)PARTIAL_TOTAL_LEN; idx += lsize) {
+        acc += partial_sums[idx];
+    }
+    scratch[lid] = acc;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     for (size_t stride = lsize >> 1; stride > 0; stride >>= 1) {

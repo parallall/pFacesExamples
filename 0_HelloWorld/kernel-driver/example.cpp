@@ -74,33 +74,40 @@ pFacesExample::pFacesExample(
 /// Provides an implementation of the virtual method @c configureParallelProgram.
 void pFacesExample::configureParallelProgram(pfacesParallelProgram& parallelProgram) {
 
-  // Check we run within only one device.
-  PFACES_ASSERT_CONTEXT(parallelProgram.countTargetDevices() == 1, "This example supports only one target device.");
-
-  // Get target machine/device.
+  // Get target machine and devices (gracefully picks the fastest device if multiple are passed).
   const auto& thisMachine = parallelProgram.getMachine();
-  const auto& thisDevice = parallelProgram.getTargetDevices()[0];
-  const size_t thisDeviceIdx = parallelProgram.getTargetDevicesIndicies()[0];
+  const auto& targetDevices = parallelProgram.getTargetDevicesIndicies();
 
   // Define the range/offset for this kernel.
-  const cl::NDRange ndKernelRange(thread_grid_x, thread_grid_y);
-  const cl::NDRange ndKernelOffset(0U, 0U);
+  cl::NDRange ndKernelRange(thread_grid_x, thread_grid_y, 1U);
+  cl::NDRange ndKernelOffset(0U, 0U, 0U);
+
+  pfacesParallelAdvisor advisor(thisMachine, targetDevices);
+  auto perDevJobs = advisor.distributeJob(
+    *this,
+    0U,
+    ndKernelRange,
+    ndKernelOffset,
+    parallelProgram.m_isFixedJobDistribution,
+    parallelProgram.m_fixedJobDistribution,
+    true,
+    false,
+    false);
+
+  const cl::Device& activeDevice = perDevJobs[0]->getDevice();
 
   // Allocate device memory zero-initialized and record buffer index.
-  const auto memReport = allocateMemory(parallelProgram.m_dataPool, thisMachine, {thisDeviceIdx}, 1U, true);
+  const auto memReport = allocateMemory(parallelProgram.m_dataPool, thisMachine, targetDevices, 1U, true);
   m_state->dataOutBufIdx = getBufferIndex("exampleKernelFunction", "data_in", memReport);
 
   // An instruction to show a simple message from the CPU side.
   parallelProgram.addNetInstruction()->setAsMessage("Hello World from host side !");
 
-  // An instruction to launch an execute job with single parallel task in the targeted device.
-  auto execJob = std::make_shared<pfacesDeviceExecuteJob>(thisDevice);
-  execJob->setKernelFunctionIdx(0U, 1U);
-  execJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndKernelOffset, ndKernelRange, ndKernelRange));
-  parallelProgram.addNetInstruction()->setAsDeviceExecute(execJob);
+  // Launch the single-thread handshake task on the selected device.
+  parallelProgram.addNetInstruction()->setAsDeviceExecute(perDevJobs[0]);
 
   // Read back the device handshake token for host verification.
-  auto readJob = std::make_shared<pfacesDeviceReadJob>(thisDevice, 0U, 1U, 0U);
+  auto readJob = std::make_shared<pfacesDeviceReadJob>(activeDevice, 0U, 1U, 0U);
   parallelProgram.addNetInstruction()->setAsReadDeviceBuffer(readJob);
 
   // An instruction for synchronization.
@@ -115,8 +122,29 @@ void pFacesExample::configureParallelProgram(pfacesParallelProgram& parallelProg
 
 /// provides an implementation of the virtual method @c configureTuneParallelProgram.
 void pFacesExample::configureTuneParallelProgram(pfacesParallelProgram& tuneParallelProgram, size_t targetFunctionIdx) {
-  std::ignore = tuneParallelProgram;
   std::ignore = targetFunctionIdx;
+  const auto& thisMachine = tuneParallelProgram.getMachine();
+  const auto& targetDevices = tuneParallelProgram.getTargetDevicesIndicies();
+  const cl::Device& thisDevice = tuneParallelProgram.getTargetDevices()[0];
+
+  const cl::NDRange ndKernelRange(thread_grid_x, thread_grid_y, 1U);
+  const cl::NDRange ndKernelOffset(0U, 0U, 0U);
+
+  allocateMemory(tuneParallelProgram.m_dataPool, thisMachine, targetDevices, 1U, true);
+
+  auto tuneJob = std::make_shared<pfacesDeviceExecuteJob>(thisDevice);
+  tuneJob->setKernelFunctionIdx(0U, 1U);
+  tuneJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndKernelOffset, ndKernelRange, ndKernelRange));
+
+  tuneParallelProgram.m_spInstructionList.clear();
+  tuneParallelProgram.addNetInstruction()->setAsDeviceExecute(tuneJob);
+  tuneParallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+
+  tuneParallelProgram.m_Universal_globalNDRange = ndKernelRange;
+  tuneParallelProgram.m_Universal_offsetNDRange = ndKernelOffset;
+  tuneParallelProgram.m_Process_globalNDRange = ndKernelRange;
+  tuneParallelProgram.m_Process_offsetNDRange = ndKernelOffset;
+  tuneParallelProgram.m_isInitialized = true;
 }
 }  // namespace pFacesExamples
 

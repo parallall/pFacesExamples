@@ -14,7 +14,7 @@ __kernel void histogramCompute(
   const uint lid = (uint)get_local_id(0);
   const uint wgSize = (uint)get_local_size(0);
   const uint gid = (uint)get_global_id(0);
-  const uint totalThreads = (uint)get_global_size(0);
+  const uint totalThreads = (uint)UNIVERSAL_WIDTH_X;
   const uint n = (uint)(@@HIST_N@@);
 
   for (uint b = lid; b < HIST_BINS; b += wgSize) {

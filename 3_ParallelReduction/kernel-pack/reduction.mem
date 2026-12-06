@@ -16,6 +16,9 @@ reducePartial {
         baseTypeSize = "4";
         baseTypeMultiple = "1";
         isRangeScalable = "false";
+        deviceMultiple = "true";
+        requiresSubBuffering = "true";
+        equalSubBufferSizes = "true";
     }
     scratch {
         MemConfig = "pfaces_rw_global";

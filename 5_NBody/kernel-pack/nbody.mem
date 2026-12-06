@@ -16,6 +16,7 @@ nbodyStepAB {
         baseTypeSize = "16";
         baseTypeMultiple = "1";
         isRangeScalable = "false";
+        requiresSubBuffering = "true";
     }
     vel {
         MemConfig = "pfaces_rw_global";
@@ -25,6 +26,7 @@ nbodyStepAB {
         baseTypeSize = "16";
         baseTypeMultiple = "1";
         isRangeScalable = "false";
+        requiresSubBuffering = "true";
     }
     tile_pos {
         MemConfig = "pfaces_rw_global";
@@ -62,6 +64,7 @@ nbodyStepBA {
         isRangeScalable = "false";
         isNewOrResident = "false";
         residentArgRef = "nbodyStepAB.pos_in";
+        requiresSubBuffering = "true";
     }
     vel {
         MemConfig = "pfaces_rw_global";
@@ -73,6 +76,7 @@ nbodyStepBA {
         isRangeScalable = "false";
         isNewOrResident = "false";
         residentArgRef = "nbodyStepAB.vel";
+        requiresSubBuffering = "true";
     }
     tile_pos {
         MemConfig = "pfaces_rw_global";

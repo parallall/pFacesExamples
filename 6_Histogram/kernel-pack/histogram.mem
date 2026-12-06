@@ -7,6 +7,9 @@ zeroBins {
         baseTypeSize = "4";
         baseTypeMultiple = "256";
         isRangeScalable = "false";
+        deviceMultiple = "true";
+        requiresSubBuffering = "true";
+        equalSubBufferSizes = "true";
     }
 }
 
@@ -30,6 +33,8 @@ histogramCompute {
         isRangeScalable = "false";
         isNewOrResident = "false";
         residentArgRef = "zeroBins.bins";
+        requiresSubBuffering = "true";
+        equalSubBufferSizes = "true";
     }
     local_bins {
         MemConfig = "pfaces_rw_global";

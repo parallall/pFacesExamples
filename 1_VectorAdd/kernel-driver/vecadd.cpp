@@ -96,19 +96,27 @@ VectorAddKernel::VectorAddKernel(
 }
 
 void VectorAddKernel::configureParallelProgram(pfacesParallelProgram& parallelProgram) {
-  PFACES_ASSERT_CONTEXT(
-    parallelProgram.countTargetDevices() == 1U,
-    "1_VectorAdd targets a single OpenCL device.");
-
   const auto& thisMachine = parallelProgram.getMachine();
-  const auto& thisDevice = parallelProgram.getTargetDevices()[0];
-  const size_t thisDeviceIdx = parallelProgram.getTargetDevicesIndicies()[0];
+  const auto& targetDevices = parallelProgram.getTargetDevicesIndicies();
+  const auto& firstDevice = parallelProgram.getTargetDevices()[0];
 
   const size_t n = m_state->length;
-  const cl::NDRange ndGlobal(n, 1U);
-  const cl::NDRange ndOffset(0U, 0U);
+  cl::NDRange ndGlobal(n, 1U, 1U);
+  cl::NDRange ndOffset(0U, 0U, 0U);
 
-  allocateMemory(parallelProgram.m_dataPool, thisMachine, {thisDeviceIdx}, n, false);
+  pfacesParallelAdvisor advisor(thisMachine, targetDevices);
+  auto perDevJobs = advisor.distributeJob(
+    *this,
+    0U,
+    ndGlobal,
+    ndOffset,
+    parallelProgram.m_isFixedJobDistribution,
+    parallelProgram.m_fixedJobDistribution,
+    true,
+    false,
+    false);
+
+  const auto memReport = allocateMemory(parallelProgram.m_dataPool, thisMachine, targetDevices, n, false);
 
   std::vector<float> initA(n);
   std::vector<float> initB(n);
@@ -120,20 +128,33 @@ void VectorAddKernel::configureParallelProgram(pfacesParallelProgram& parallelPr
   memoryWriteArgument(parallelProgram.m_dataPool, 0U, 0U, reinterpret_cast<const char*>(initA.data()), nBytes, 0U);
   memoryWriteArgument(parallelProgram.m_dataPool, 0U, 1U, reinterpret_cast<const char*>(initB.data()), nBytes, 0U);
 
-  // When running without -hm, explicitly enqueue H2D buffer writes before execution.
-  if (!parallelProgram.m_useHostMemory) {
-    for (size_t argIdx : {0U, 1U}) {
-      auto writeJob = std::make_shared<pfacesDeviceWriteJob>(thisDevice, 0U, 3U, argIdx);
-      parallelProgram.addNetInstruction()->setAsWriteDeviceBuffer(writeJob);
+  // Configure sub-buffers for output C when running across multiple target devices.
+  if (parallelProgram.countTargetDevices() > 1U) {
+    const size_t cBufIdx = getBufferIndex("vecadd", "C", memReport);
+    auto subBufsC = getSubBuffers(perDevJobs, 0U, 2U, parallelProgram.m_dataPool[cBufIdx].second, 1U, 0U);
+    for (size_t i = 0; i < perDevJobs.size(); i++) {
+      perDevJobs[i]->setSubBufferBase(2U, subBufsC[i].first);
+      perDevJobs[i]->setSubBufferSize(2U, subBufsC[i].second);
     }
   }
 
-  auto execJob = std::make_shared<pfacesDeviceExecuteJob>(thisDevice);
-  execJob->setKernelFunctionIdx(0, 3U);
-  execJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndOffset, ndGlobal, cl::NullRange));
-  parallelProgram.addNetInstruction()->setAsDeviceExecute(execJob);
+  // When running without -hm, explicitly enqueue H2D buffer writes before execution.
+  if (!parallelProgram.m_useHostMemory) {
+    for (size_t argIdx : {0U, 1U}) {
+      auto writeJob = std::make_shared<pfacesDeviceWriteJob>(firstDevice, 0U, 3U, argIdx);
+      parallelProgram.addNetInstruction()->setAsWriteDeviceBuffer(writeJob);
+    }
+    if (parallelProgram.countTargetDevices() > 1U) {
+      parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+    }
+  }
 
-  auto readJob = std::make_shared<pfacesDeviceReadJob>(thisDevice, 0U, 3U, 2U);
+  for (auto& job : perDevJobs) {
+    parallelProgram.addNetInstruction()->setAsDeviceExecute(job);
+  }
+  parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+
+  auto readJob = std::make_shared<pfacesDeviceReadJob>(firstDevice, 0U, 3U, 2U);
   parallelProgram.addNetInstruction()->setAsReadDeviceBuffer(readJob);
   parallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
 
@@ -145,8 +166,30 @@ void VectorAddKernel::configureParallelProgram(pfacesParallelProgram& parallelPr
 
 void VectorAddKernel::configureTuneParallelProgram(
   pfacesParallelProgram& tuneParallelProgram, size_t targetFunctionIdx) {
-  std::ignore = tuneParallelProgram;
   std::ignore = targetFunctionIdx;
+  const auto& thisMachine = tuneParallelProgram.getMachine();
+  const auto& targetDevices = tuneParallelProgram.getTargetDevicesIndicies();
+  const auto& thisDevice = tuneParallelProgram.getTargetDevices()[0];
+
+  const size_t n = m_state->length;
+  const cl::NDRange ndGlobal(n, 1U, 1U);
+  const cl::NDRange ndOffset(0U, 0U, 0U);
+
+  allocateMemory(tuneParallelProgram.m_dataPool, thisMachine, targetDevices, n, true);
+
+  auto tuneJob = std::make_shared<pfacesDeviceExecuteJob>(thisDevice);
+  tuneJob->setKernelFunctionIdx(0, 3U);
+  tuneJob->addTask(std::make_shared<pfacesDeviceExecuteTask>(ndOffset, ndGlobal, cl::NullRange));
+
+  tuneParallelProgram.m_spInstructionList.clear();
+  tuneParallelProgram.addNetInstruction()->setAsDeviceExecute(tuneJob);
+  tuneParallelProgram.addNetInstruction()->setAsBlockingSyncPoint();
+
+  tuneParallelProgram.m_Universal_globalNDRange = ndGlobal;
+  tuneParallelProgram.m_Universal_offsetNDRange = ndOffset;
+  tuneParallelProgram.m_Process_globalNDRange = ndGlobal;
+  tuneParallelProgram.m_Process_offsetNDRange = ndOffset;
+  tuneParallelProgram.m_isInitialized = true;
 }
 
 }  // namespace pFacesExamples
