@@ -29,9 +29,9 @@ jobs:
             ca-certificates build-essential cmake curl unzip git \
             opencl-headers ocl-icd-opencl-dev pocl-opencl-icd clinfo
 
-      - name: Download and Install pFaces v1.5
+      - name: Download and Install pFaces v1.5.2
         run: |
-          curl -fsSL "https://github.com/parallall/pFaces/releases/download/v1.5.1/pFaces-1.5-Linux-$(uname -m).zip" -o pfaces.zip
+          curl -fsSL "https://github.com/parallall/pFaces/releases/download/v1.5.2/pFaces-1.5-Linux-$(uname -m).zip" -o pfaces.zip
           sudo mkdir -p /opt/pfaces
           sudo unzip -q pfaces.zip -d /opt/pfaces
           cd /opt/pfaces
